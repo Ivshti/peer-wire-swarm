@@ -32,6 +32,8 @@ var UTP_RATE = 5;
 var UTP_BURST = 20;
 var UTP_REFUSALS = ['UTP_ECONNREFUSED', 'UTP_ECONNRESET'];
 var DEFAULT_SIZE = 100;
+// The longest legitimate one is the bitfield, one bit per piece
+var MAX_MESSAGE_SIZE = 4 * 1024 * 1024;
 
 // Shared by all swarms, since it's about the network
 var utpHealth = {unanswered: 0, tcpWorked: false, offUntil: 0};
@@ -51,6 +53,8 @@ var onutpresult = function(answered) {
 	utpHealth.tcpWorked = false;
 };
 
+var logged = 0;
+
 var toBuffer = function(str, encoding) {
 	return Buffer.isBuffer(str) ? str : new Buffer(str, encoding);
 };
@@ -62,6 +66,30 @@ var toAddress = function(wire) {
 
 var onwire = function(swarm, connection, onhandshake, isServer, timeout) {
 	var wire = peerWireProtocol(swarm._pwp);
+
+	// Anyone can send us anything: drop a peer whose message we can't handle, and don't keep a message of up to 4 GB in memory
+	// until it is complete
+	var parse = wire._parse;
+	var write = wire._write;
+	wire._parse = function(size, parser) {
+		if (size > MAX_MESSAGE_SIZE && size !== Number.MAX_VALUE) throw new Error('message too long');
+		parse.call(wire, size, parser);
+	};
+	wire._write = function(data, encoding, callback) {
+		var called = false;
+		var done = function(err) {
+			called = true;
+			callback(err);
+		};
+		try {
+			write.call(wire, data, encoding, done);
+		} catch (err) {
+			// could also be a mistake of ours, in a handler of the message
+			if (logged++ < 5) console.error('peer dropped: ' + (err && err.stack));
+			connection.destroy();
+			if (!called) done();
+		}
+	};
 
 	var destroy = function() {
 		connection.destroy();
@@ -475,6 +503,7 @@ Swarm.prototype._onwire = function(connection, wire) {
 	var cleanup = once(function() {
 		self.emit('wire-disconnect', wire, connection);
 		self.wires.splice(self.wires.indexOf(wire), 1);
+		wire.setKeepAlive(false);
 		connection.destroy();
 	});
 
@@ -485,6 +514,7 @@ Swarm.prototype._onwire = function(connection, wire) {
 	wire.on('close', cleanup);
 	wire.on('finish', cleanup);
 
+	wire.setKeepAlive(true); // most peers hang up after two silent minutes, e.g. while the player is paused
 	this.wires.push(wire);
 	this.emit('wire', wire, connection);
 };
