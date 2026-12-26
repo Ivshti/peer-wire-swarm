@@ -19,6 +19,7 @@ var OFFLINE_WAIT = 10000;
 var OFFLINE_RETRIES = 30;
 // How long TCP gets before uTP is tried next to it
 var UTP_DELAY = 500;
+var UTP_CONNECTION_TIMEOUT = 4000; // the third SYN goes out after 2 s
 // Peers waiting for a try over uTP; more than this are forgotten, like any peer that doesn't answer
 var UTP_QUEUE = 200;
 // This many dials over uTP in a row without any answer, not even a refusal, while TCP works: the network probably blocks UDP, so leave it
@@ -59,7 +60,7 @@ var toAddress = function(wire) {
 	return wire.peerAddress;
 };
 
-var onwire = function(swarm, connection, onhandshake, isServer) {
+var onwire = function(swarm, connection, onhandshake, isServer, timeout) {
 	var wire = peerWireProtocol(swarm._pwp);
 
 	var destroy = function() {
@@ -67,7 +68,7 @@ var onwire = function(swarm, connection, onhandshake, isServer) {
 		connection.emit('timeout');
 	};
 
-	var connectTimeout = !isServer && setTimeout(destroy, swarm.connectTimeout);
+	var connectTimeout = !isServer && setTimeout(destroy, timeout || swarm.connectTimeout);
 	var handshakeTimeout = setTimeout(destroy, swarm.handshakeTimeout);
 
 	if (handshakeTimeout.unref) handshakeTimeout.unref();
@@ -129,7 +130,6 @@ var join = function(port, swarm) {
 		}
 
 		servers.push(net.createServer(onconnection));
-		if (swarm.utp) servers.push(swarm.utp.createServer(onconnection));
 
 		var loop = function(i) {
 			if (i < servers.length) return servers[i].listen(port, loop.bind(null, i+1))
@@ -174,7 +174,7 @@ var Swarm = function(infoHash, peerId, options) {
 
 	this.port = 0;
 	this.size = options.size || DEFAULT_SIZE;
-	this.utp = options.utp || null; // a module with the API of utp-native: connect() and createServer()
+	this.utp = options.utp || null; // a module with connect(port, host), only used to dial out
 	this.handshakeTimeout = options.handshakeTimeout || HANDSHAKE_TIMEOUT;
 	this.connectTimeout = options.connectTimeout || CONNECTION_TIMEOUT;
 	
@@ -381,7 +381,7 @@ Swarm.prototype._connect = function(addr, peer, transport) {
 			if (other !== wire) other.destroy();
 		});
 		self._onwire(connection, wire);
-	});
+	}, false, transport === 'utp' && UTP_CONNECTION_TIMEOUT);
 
 	connection.on('connect', function() {
 		answered = true;
