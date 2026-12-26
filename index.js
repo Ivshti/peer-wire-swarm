@@ -11,9 +11,13 @@ var HANDSHAKE_TIMEOUT = 25000;
 var CONNECTION_TIMEOUT = 3000;
 // Waits before dialling a peer that worked before. About an hour in total, so that a peer (or our own network) can be away for a while
 var RECONNECT_WAIT = [4000, 8000, 12000, 30000, 60000, 120000, 300000, 600000, 600000, 600000, 600000, 600000];
-// These mean that we have no network ourselves, e.g. right after waking up; they say nothing about the peer
+// A waiting peer that is found again is dialled right away, but not sooner than this: one DHT lookup reports the same peer many times
+var REDISCOVER_AFTER = 30000;
+// Without any working peer, these mean that we have no network ourselves, e.g. right after waking up, and say nothing about the peer.
+// Junk addresses (multicast etc.) give them too, hence the limit
 var OFFLINE_ERRORS = ['ENETUNREACH', 'ENETDOWN', 'EADDRNOTAVAIL'];
 var OFFLINE_WAIT = 10000;
+var OFFLINE_RETRIES = 30;
 var DEFAULT_SIZE = 100;
 
 var toBuffer = function(str, encoding) {
@@ -204,7 +208,8 @@ Swarm.prototype.priority = function(addr, level) {
 };
 
 Swarm.prototype.add = function(addr) {
-	if (this._destroyed || this._peers[addr]) return;
+	if (this._destroyed) return;
+	if (this._peers[addr]) return this._rediscovered(addr, this._peers[addr]);
 
 	var port = Number(addr.split(':')[1]);
 	if (!(port > 0 && port < 65535)) return;
@@ -216,9 +221,20 @@ Swarm.prototype.add = function(addr) {
 		reconnect: false,
 		priority: 0,
 		retries: 0,
+		offlineRetries: 0,
+		waitingSince: 0,
 		noUtp: false,
 	};
 
+	this._drain();
+};
+
+Swarm.prototype._rediscovered = function(addr, peer) {
+	if (!peer.timeout || peer.wire || peer.node || Date.now() - peer.waitingSince < REDISCOVER_AFTER) return;
+	clearTimeout(peer.timeout);
+	peer.timeout = null;
+	if (peer.retries) peer.retries--; // this dial is not one of its retries
+	peer.node = this._queues[peer.priority].push(addr);
 	this._drain();
 };
 
@@ -305,6 +321,7 @@ Swarm.prototype._connect = function(addr, peer) {
 		if (infoHash.toString('hex') !== self.infoHash.toString('hex')) return connection.destroy();
 		peer.reconnect = true;
 		peer.retries = 0;
+		peer.offlineRetries = 0;
 		self._onwire(connection, wire);
 	});
 
@@ -317,7 +334,9 @@ Swarm.prototype._connect = function(addr, peer) {
 	wire.once('close', function() {
 		peer.wire = null;
 		if (self._peers[addr] !== peer) return;
-		if (offline && !self._destroyed) {
+		peer.waitingSince = Date.now();
+		if (offline && !self._destroyed && !self.wires.length && peer.offlineRetries < OFFLINE_RETRIES) {
+			peer.offlineRetries++;
 			peer.timeout = setTimeout(repush, OFFLINE_WAIT);
 			return;
 		}
