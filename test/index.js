@@ -43,6 +43,23 @@ var noNetwork = function(match) {
 	return function() { net.connect = connect; };
 };
 
+// Stands for a uTP module: every dial goes to one TCP port instead
+var fakeUtp = function(port, connect, silent) {
+	return {
+		dials: 0,
+		connect: function() {
+			this.dials++;
+			var c = (connect || net.connect).call(net, port, '127.0.0.1');
+			var emit = c.emit;
+			c.emit = function(name, err) {
+				if (name === 'error' && !silent) err.code = 'UTP_ECONNREFUSED';
+				return emit.apply(this, arguments);
+			};
+			return c;
+		}
+	};
+};
+
 var tests = {
 	'a disconnect takes one retry and queues the peer once': function(done) {
 		seeder(0, function(server, addr) {
@@ -176,6 +193,113 @@ var tests = {
 				}, 100);
 			});
 		});
+	},
+	'uTP: a peer that refuses TCP is reached at once, and stays on uTP': function(done) {
+		seeder(0, function(server, addr) {
+			var utp = fakeUtp(+addr.split(':')[1]);
+			var swarm = new Swarm(IH, ID, {size: 5, utp: utp});
+			swarm.add('127.0.0.1:1');
+			swarm.once('wire', function(wire) {
+				var peer = swarm._peers['127.0.0.1:1'];
+				assert.equal(peer.transport, 'utp');
+				assert.equal(utp.dials, 1);
+				assert.equal(swarm.tries, 2);
+				wire.destroy();
+				swarm.once('wire', function() {
+					assert.equal(utp.dials, 2);
+					assert.equal(swarm.tries, 3);
+					server.down();
+					swarm.destroy();
+					done();
+				});
+			});
+		});
+	},
+	'uTP: not used for peers that work over TCP, nor while others are waiting': function(done) {
+		seeder(0, function(server, addr) {
+			var utp = fakeUtp(2, net.connect);
+			var swarm = new Swarm(IH, ID, {size: 1, utp: utp});
+			var order = [];
+			var connect = net.connect;
+			net.connect = function(port) { order.push('tcp ' + port); return connect.apply(net, arguments); };
+			var utpConnect = utp.connect;
+			utp.connect = function(port) { order.push('utp ' + port); return utpConnect.apply(utp, arguments); };
+			['127.0.0.1:1', '127.0.0.1:2', '127.0.0.1:3'].forEach(function(a) { swarm.add(a); });
+			realSetTimeout(function() {
+				assert.deepEqual(order, ['tcp 1', 'tcp 2', 'tcp 3', 'utp 1', 'utp 2', 'utp 3']);
+				assert.equal(Object.keys(swarm._peers).length, 0);
+				swarm.add(addr);
+				swarm.once('wire', function() {
+					realSetTimeout(function() {
+						net.connect = connect;
+						assert.equal(utp.dials, 3);
+						server.down();
+						swarm.destroy();
+						done();
+					}, 700);
+				});
+			}, 500);
+		});
+	},
+	'uTP: joins after 500 ms of silence, and the loser is closed': function(done) {
+		seeder(0, function(server, addr) {
+			var silent = net.createServer(function() {});
+			silent.listen(0, '127.0.0.1', function() {
+				var connect = net.connect;
+				var slow = '127.0.0.1:' + silent.address().port;
+				net.connect = function() { // never gets through
+					var c = connect.apply(net, arguments);
+					var emit = c.emit;
+					c.emit = function(name) { return name === 'connect' ? false : emit.apply(this, arguments); };
+					return c;
+				};
+				var utp = fakeUtp(+addr.split(':')[1], connect);
+				var swarm = new Swarm(IH, ID, {size: 5, utp: utp, connectTimeout: 60000});
+				var t = realNow();
+				swarm.add(slow);
+				swarm.once('wire', function() {
+					assert(realNow() - t > 450 && realNow() - t < 900, 'after ' + (realNow() - t));
+					realSetTimeout(function() {
+						net.connect = connect;
+						assert.equal(swarm.connections.length, 1);
+						assert.equal(swarm.wires.length, 1);
+						assert.equal(swarm._peers[slow].dials.length, 1);
+						assert.equal(swarm.queued, 0);
+						silent.close();
+						server.down();
+						swarm.destroy();
+						done();
+					}, 100);
+				});
+			});
+		});
+	},
+	'uTP: rests after 100 dials without an answer, but only if TCP works': function(done) {
+		var health = Swarm.utpHealth;
+		var utp = fakeUtp(2, net.connect, true);
+		var swarm = new Swarm(IH, ID, {size: 50, utp: utp});
+		var add = function(from) { for (var i = 0; i < 150; i++) swarm.add('127.0.' + (from + (i >> 7)) + '.' + (1 + i % 128) + ':1'); };
+		var connect = net.connect;
+		net.connect = function() { return connect.call(net, 1, '127.0.0.1'); };
+		health.unanswered = 0;
+		health.tcpWorked = false;
+		add(0);
+		realSetTimeout(function() {
+			assert.equal(utp.dials, 150);
+			assert.equal(health.offUntil, 0);
+			health.unanswered = 0;
+			health.tcpWorked = true;
+			add(10);
+			realSetTimeout(function() {
+				net.connect = connect;
+				assert(health.offUntil > Date.now());
+				assert(utp.dials >= 250 && utp.dials < 300, 'dials ' + utp.dials);
+				assert.equal(Object.keys(swarm._peers).length, 0);
+				health.offUntil = 0;
+				swarm.destroy();
+				done();
+			}, 1200);
+		}, 1200);
 	},
 	'a peer that never worked is still forgotten': function(done) {
 		var swarm = new Swarm(IH, ID, {size: 5});

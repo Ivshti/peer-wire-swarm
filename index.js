@@ -1,4 +1,3 @@
-var utp = require('utp');
 var net = require('net');
 var fifo = require('fifo');
 var once = require('once');
@@ -18,7 +17,24 @@ var REDISCOVER_AFTER = 30000;
 var OFFLINE_ERRORS = ['ENETUNREACH', 'ENETDOWN', 'EADDRNOTAVAIL'];
 var OFFLINE_WAIT = 10000;
 var OFFLINE_RETRIES = 30;
+// How long TCP gets before uTP is tried next to it
+var UTP_DELAY = 500;
+// Peers waiting for a try over uTP; more than this are forgotten, like any peer that doesn't answer
+var UTP_QUEUE = 200;
+// This many dials over uTP without any answer, not even a refusal, while TCP works: the network probably blocks UDP, so leave it for a while
+var UTP_GIVE_UP = 100;
+var UTP_PAUSE = 30 * 60 * 1000;
+var UTP_REFUSALS = ['UTP_ECONNREFUSED', 'UTP_ECONNRESET'];
 var DEFAULT_SIZE = 100;
+
+// Shared by all swarms, since it's about the network
+var utpHealth = {unanswered: 0, tcpWorked: false, offUntil: 0};
+var onutpresult = function(answered) {
+	if (!answered && ++utpHealth.unanswered < UTP_GIVE_UP) return;
+	if (!answered && utpHealth.tcpWorked) utpHealth.offUntil = Date.now() + UTP_PAUSE;
+	utpHealth.unanswered = 0;
+	utpHealth.tcpWorked = false;
+};
 
 var toBuffer = function(str, encoding) {
 	return Buffer.isBuffer(str) ? str : new Buffer(str, encoding);
@@ -99,7 +115,7 @@ var join = function(port, swarm) {
 		}
 
 		servers.push(net.createServer(onconnection));
-		if (swarm.utp) servers.push(utp.createServer(onconnection));
+		if (swarm.utp) servers.push(swarm.utp.createServer(onconnection));
 
 		var loop = function(i) {
 			if (i < servers.length) return servers[i].listen(port, loop.bind(null, i+1))
@@ -144,7 +160,7 @@ var Swarm = function(infoHash, peerId, options) {
 
 	this.port = 0;
 	this.size = options.size || DEFAULT_SIZE;
-	this.utp = options.utp || false;
+	this.utp = options.utp || null; // a module with the API of utp-native: connect() and createServer()
 	this.handshakeTimeout = options.handshakeTimeout || HANDSHAKE_TIMEOUT;
 	this.connectTimeout = options.connectTimeout || CONNECTION_TIMEOUT;
 	
@@ -167,6 +183,7 @@ var Swarm = function(infoHash, peerId, options) {
 
 	this._destroyed = false;
 	this._queues = [fifo()];
+	this._utpQueue = fifo(); // failed over TCP; not part of `queued`, so the search for better peers goes on
 	this._peers = {};
 	this._pwp = {speed:options.speed};
 };
@@ -199,7 +216,7 @@ Swarm.prototype.priority = function(addr, level) {
 
 	if (!this._queues[level]) this._queues[level] = fifo();
 
-	if (peer.node) {
+	if (peer.node && peer.node.list !== this._utpQueue) {
 		this._queues[peer.priority].remove(peer.node);
 		peer.node = this._queues[level].push(addr);
 	}
@@ -216,14 +233,17 @@ Swarm.prototype.add = function(addr) {
 
 	this._peers[addr] = {
 		node: this._queues[0].push(addr),
-		wire: null,
+		wire: null, // the working connection
+		dials: [], // all of them, also those still connecting
+		transport: null, // what worked
+		tcpFailed: false,
+		utpTried: false,
 		timeout: null,
 		reconnect: false,
 		priority: 0,
 		retries: 0,
 		offlineRetries: 0,
 		waitingSince: 0,
-		noUtp: false,
 	};
 
 	this._drain();
@@ -234,8 +254,7 @@ Swarm.prototype._rediscovered = function(addr, peer) {
 	clearTimeout(peer.timeout);
 	peer.timeout = null;
 	if (peer.retries) peer.retries--; // this dial is not one of its retries
-	peer.node = this._queues[peer.priority].push(addr);
-	this._drain();
+	this._repush(addr, peer);
 };
 
 Swarm.prototype.remove = function(addr) {
@@ -273,89 +292,124 @@ Swarm.prototype._remove = function(addr) {
 	var peer = this._peers[addr];
 	if (!peer) return;
 	delete this._peers[addr];
-	if (peer.node) this._queues[peer.priority].remove(peer.node);
+	if (peer.node) peer.node.list.remove(peer.node);
 	if (peer.timeout) clearTimeout(peer.timeout);
-	if (peer.wire) peer.wire.destroy();
+	peer.dials.slice().forEach(function(wire) { wire.destroy(); });
 };
 
 // Fills all free slots, not just one: several may have become free while paused
 Swarm.prototype._drain = function() {
 	var addr;
 	while (!this._destroyed && !this.paused && this.connections.length < this.size && (addr = this._shift())) {
-		if (this._peers[addr]) this._connect(addr, this._peers[addr]);
+		var peer = this._peers[addr];
+		if (!peer) continue;
+		peer.node = null;
+		if (peer.tcpFailed && !this._mayTryUtp(peer)) this._remove(addr);
+		else this._connect(addr, peer, peer.tcpFailed ? 'utp' : peer.transport || 'tcp');
 	}
 };
 
-Swarm.prototype._connect = function(addr, peer) {
+// uTP is the last resort: only for a peer that never worked over TCP, and only while no other peer is waiting to be tried
+Swarm.prototype._mayTryUtp = function(peer) {
+	return !!this.utp && !peer.transport && !peer.utpTried && Date.now() >= utpHealth.offUntil;
+};
+
+Swarm.utpHealth = utpHealth; // for tests and statistics
+
+Swarm.prototype._connect = function(addr, peer, transport) {
 	var self = this;
+	var parts = addr.split(':');
+	var offline = false;
+	var answered = false;
+	var timer = null;
 
 	self.tries++;
-
-	var repush = function() {
-		peer.node = self._queues[peer.priority].push(addr);
-		self._drain();
-	};
-
-	var parts = addr.split(':');
-	var connection;
-	var offline = false;
-
-	if(this.utp && !peer.noUtp) {
-		connection = utp.connect(parts[1], parts[0]);
-		connection.on('timeout', function() {
-			// Unable to connect to peer with uTP
-			// Assume it doesn't support it.
-			peer.noUtp = true;
-			repush();
-		});
-	} else {
-		connection = net.connect(parts[1], parts[0]);
-	}
-
 	if (peer.timeout) clearTimeout(peer.timeout);
-
 	peer.node = null;
 	peer.timeout = null;
 
+	var connection = transport === 'utp' ? this.utp.connect(parts[1], parts[0]) : net.connect(parts[1], parts[0]);
+
+	if (transport === 'utp') peer.utpTried = true;
+	else if (this._mayTryUtp(peer)) {
+		// No answer yet? Almost every peer that answers over TCP does so by now, so don't wait for the timeout if we have nothing else to do
+		timer = setTimeout(function() {
+			timer = null;
+			if (self._destroyed || self.paused || self._peers[addr] !== peer || self.queued || self.connections.length >= self.size) return;
+			if (self._mayTryUtp(peer)) self._connect(addr, peer, 'utp');
+		}, UTP_DELAY);
+		if (timer.unref) timer.unref();
+	}
+
 	var wire = onwire(this, connection, function(infoHash) {
 		if (infoHash.toString('hex') !== self.infoHash.toString('hex')) return connection.destroy();
+		if (peer.wire || self._peers[addr] !== peer) return connection.destroy(); // the other transport was faster
+		peer.wire = wire;
+		peer.transport = transport;
+		peer.tcpFailed = false;
+		if (transport === 'tcp') utpHealth.tcpWorked = true;
 		peer.reconnect = true;
 		peer.retries = 0;
 		peer.offlineRetries = 0;
+		peer.dials.slice().forEach(function(other) {
+			if (other !== wire) other.destroy();
+		});
 		self._onwire(connection, wire);
 	});
 
+	connection.on('connect', function() {
+		answered = true;
+		clearTimeout(timer);
+	});
 	connection.on('error', function(err) {
 		if (err && OFFLINE_ERRORS.indexOf(err.code) !== -1) offline = true;
+		if (err && UTP_REFUSALS.indexOf(err.code) !== -1) answered = true;
 	});
 
 	// Once: the wire emits 'close' for every destroy(), up to three times per disconnect. Each one used to take a retry and to queue
 	// the peer again; the extra entries outlived the peer and kept `queued` above zero
 	wire.once('close', function() {
-		peer.wire = null;
-		if (self._peers[addr] !== peer) return;
+		clearTimeout(timer);
+		connection.destroy(); // destroying a wire only ends the connection, and a silent peer would keep its slot
+		peer.dials.splice(peer.dials.indexOf(wire), 1);
+		if (peer.wire === wire) peer.wire = null;
+		if (self._destroyed || self._peers[addr] !== peer) return;
+		if (transport === 'utp' && !peer.wire) onutpresult(answered);
+		if (peer.wire || peer.dials.length || peer.node) return; // connected, or still trying, over the other transport
+
 		peer.waitingSince = Date.now();
-		if (offline && !self._destroyed && !self.wires.length && peer.offlineRetries < OFFLINE_RETRIES) {
+		if (offline && !self.wires.length && peer.offlineRetries < OFFLINE_RETRIES) {
 			peer.offlineRetries++;
-			peer.timeout = setTimeout(repush, OFFLINE_WAIT);
+			peer.utpTried = peer.tcpFailed = false;
+			peer.timeout = setTimeout(self._repush.bind(self, addr, peer), OFFLINE_WAIT);
 			return;
 		}
-		if (!peer.reconnect || self._destroyed || peer.retries >= RECONNECT_WAIT.length) return self._remove(addr);
-		peer.timeout = setTimeout(repush, RECONNECT_WAIT[peer.retries++]);
+		if (transport === 'tcp' && self._mayTryUtp(peer) && self._utpQueue.length < UTP_QUEUE) {
+			peer.tcpFailed = true;
+			peer.node = self._utpQueue.push(addr);
+			return; // the connection's 'close' calls _drain()
+		}
+		if (!peer.reconnect || peer.retries >= RECONNECT_WAIT.length) return self._remove(addr);
+		peer.timeout = setTimeout(self._repush.bind(self, addr, peer), RECONNECT_WAIT[peer.retries++]);
 	});
 
-	peer.wire = wire;
+	peer.dials.push(wire);
 	self._onconnection(connection);
 
 	wire.peerAddress = addr;
 	wire.handshake(this.infoHash, this.peerId, this.handshake);
 };
 
+Swarm.prototype._repush = function(addr, peer) {
+	peer.node = this._queues[peer.priority].push(addr);
+	this._drain();
+};
+
 Swarm.prototype._shift = function() {
 	for (var i = this._queues.length-1; i >= 0; i--) {
 		if (this._queues[i] && this._queues[i].length) return this._queues[i].shift();
 	}
-	return null;
+	return this._utpQueue.shift();
 };
 
 Swarm.prototype._onincoming = function(connection, wire) {
