@@ -9,7 +9,11 @@ var util = require('util');
 
 var HANDSHAKE_TIMEOUT = 25000;
 var CONNECTION_TIMEOUT = 3000;
-var RECONNECT_WAIT = [4000, 8000, 12000];
+// Waits before dialling a peer that worked before. About an hour in total, so that a peer (or our own network) can be away for a while
+var RECONNECT_WAIT = [4000, 8000, 12000, 30000, 60000, 120000, 300000, 600000, 600000, 600000, 600000, 600000];
+// These mean that we have no network ourselves, e.g. right after waking up; they say nothing about the peer
+var OFFLINE_ERRORS = ['ENETUNREACH', 'ENETDOWN', 'EADDRNOTAVAIL'];
+var OFFLINE_WAIT = 10000;
 var DEFAULT_SIZE = 100;
 
 var toBuffer = function(str, encoding) {
@@ -258,16 +262,17 @@ Swarm.prototype._remove = function(addr) {
 	if (peer.wire) peer.wire.destroy();
 };
 
+// Fills all free slots, not just one: several may have become free while paused
 Swarm.prototype._drain = function() {
-	if (this.connections.length >= this.size || this.paused) return;
+	var addr;
+	while (!this._destroyed && !this.paused && this.connections.length < this.size && (addr = this._shift())) {
+		if (this._peers[addr]) this._connect(addr, this._peers[addr]);
+	}
+};
 
+Swarm.prototype._connect = function(addr, peer) {
 	var self = this;
-	var addr = this._shift();
-	if (!addr) return;
 
-	var peer = this._peers[addr];
-	if (!peer) return;
-	
 	self.tries++;
 
 	var repush = function() {
@@ -277,6 +282,7 @@ Swarm.prototype._drain = function() {
 
 	var parts = addr.split(':');
 	var connection;
+	var offline = false;
 
 	if(this.utp && !peer.noUtp) {
 		connection = utp.connect(parts[1], parts[0]);
@@ -302,8 +308,19 @@ Swarm.prototype._drain = function() {
 		self._onwire(connection, wire);
 	});
 
-	wire.on('close', function() {
+	connection.on('error', function(err) {
+		if (err && OFFLINE_ERRORS.indexOf(err.code) !== -1) offline = true;
+	});
+
+	// Once: the wire emits 'close' for every destroy(), up to three times per disconnect. Each one used to take a retry and to queue
+	// the peer again; the extra entries outlived the peer and kept `queued` above zero
+	wire.once('close', function() {
 		peer.wire = null;
+		if (self._peers[addr] !== peer) return;
+		if (offline && !self._destroyed) {
+			peer.timeout = setTimeout(repush, OFFLINE_WAIT);
+			return;
+		}
 		if (!peer.reconnect || self._destroyed || peer.retries >= RECONNECT_WAIT.length) return self._remove(addr);
 		peer.timeout = setTimeout(repush, RECONNECT_WAIT[peer.retries++]);
 	});
