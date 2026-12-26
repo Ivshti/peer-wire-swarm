@@ -21,14 +21,28 @@ var OFFLINE_RETRIES = 30;
 var UTP_DELAY = 500;
 // Peers waiting for a try over uTP; more than this are forgotten, like any peer that doesn't answer
 var UTP_QUEUE = 200;
-// This many dials over uTP without any answer, not even a refusal, while TCP works: the network probably blocks UDP, so leave it for a while
-var UTP_GIVE_UP = 100;
+// This many dials over uTP in a row without any answer, not even a refusal, while TCP works: the network probably blocks UDP, so leave it
+// for a while. Of random peers that fail over TCP about 1 in 15 answers, but all peers of one old torrent can be dead, hence the high number
+var UTP_GIVE_UP = 300;
 var UTP_PAUSE = 30 * 60 * 1000;
+// New dials over uTP per second, for all swarms together, after a first burst. Every dial is an entry in the router's NAT table, UDP entries
+// stay there for minutes, and cheap routers choke on a few thousand of them
+var UTP_RATE = 5;
+var UTP_BURST = 20;
 var UTP_REFUSALS = ['UTP_ECONNREFUSED', 'UTP_ECONNRESET'];
 var DEFAULT_SIZE = 100;
 
 // Shared by all swarms, since it's about the network
 var utpHealth = {unanswered: 0, tcpWorked: false, offUntil: 0};
+var utpBudget = {left: UTP_BURST, at: 0};
+var takeUtpDial = function() {
+	var now = Date.now();
+	utpBudget.left = Math.min(UTP_BURST, utpBudget.left + Math.max(0, now - utpBudget.at) / 1000 * UTP_RATE);
+	utpBudget.at = now;
+	if (utpBudget.left < 1) return false;
+	utpBudget.left--;
+	return true;
+};
 var onutpresult = function(answered) {
 	if (!answered && ++utpHealth.unanswered < UTP_GIVE_UP) return;
 	if (!answered && utpHealth.tcpWorked) utpHealth.offUntil = Date.now() + UTP_PAUSE;
@@ -183,6 +197,7 @@ var Swarm = function(infoHash, peerId, options) {
 
 	this._destroyed = false;
 	this._queues = [fifo()];
+	this._utpTimer = null;
 	this._utpQueue = fifo(); // failed over TCP; not part of `queued`, so the search for better peers goes on
 	this._peers = {};
 	this._pwp = {speed:options.speed};
@@ -270,6 +285,7 @@ Swarm.prototype.listen = function(port, onlistening) {
 
 Swarm.prototype.destroy = function() {
 	this._destroyed = true;
+	clearTimeout(this._utpTimer);
 
 	var self = this;
 	Object.keys(this._peers).forEach(function(addr) {
@@ -292,7 +308,7 @@ Swarm.prototype._remove = function(addr) {
 	var peer = this._peers[addr];
 	if (!peer) return;
 	delete this._peers[addr];
-	if (peer.node) peer.node.list.remove(peer.node);
+	if (peer.node && peer.node.list) peer.node.list.remove(peer.node);
 	if (peer.timeout) clearTimeout(peer.timeout);
 	peer.dials.slice().forEach(function(wire) { wire.destroy(); });
 };
@@ -305,8 +321,17 @@ Swarm.prototype._drain = function() {
 		if (!peer) continue;
 		peer.node = null;
 		if (peer.tcpFailed && !this._mayTryUtp(peer)) this._remove(addr);
-		else this._connect(addr, peer, peer.tcpFailed ? 'utp' : peer.transport || 'tcp');
+		else if (peer.tcpFailed && !takeUtpDial()) { // nothing but uTP dials left at this point
+			peer.node = this._utpQueue.unshift(addr);
+			if (!this._utpTimer) this._utpTimer = setTimeout(this._drainUtp.bind(this), 1000 / UTP_RATE);
+			return;
+		} else this._connect(addr, peer, peer.tcpFailed ? 'utp' : peer.transport || 'tcp');
 	}
+};
+
+Swarm.prototype._drainUtp = function() {
+	this._utpTimer = null;
+	this._drain();
 };
 
 // uTP is the last resort: only for a peer that never worked over TCP, and only while no other peer is waiting to be tried
@@ -314,6 +339,7 @@ Swarm.prototype._mayTryUtp = function(peer) {
 	return !!this.utp && !peer.transport && !peer.utpTried && Date.now() >= utpHealth.offUntil;
 };
 
+Swarm.utpBudget = utpBudget;
 Swarm.utpHealth = utpHealth; // for tests and statistics
 
 Swarm.prototype._connect = function(addr, peer, transport) {
@@ -336,7 +362,7 @@ Swarm.prototype._connect = function(addr, peer, transport) {
 		timer = setTimeout(function() {
 			timer = null;
 			if (self._destroyed || self.paused || self._peers[addr] !== peer || self.queued || self.connections.length >= self.size) return;
-			if (self._mayTryUtp(peer)) self._connect(addr, peer, 'utp');
+			if (self._mayTryUtp(peer) && takeUtpDial()) self._connect(addr, peer, 'utp');
 		}, UTP_DELAY);
 		if (timer.unref) timer.unref();
 	}

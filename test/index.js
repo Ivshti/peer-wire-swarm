@@ -274,32 +274,52 @@ var tests = {
 			});
 		});
 	},
-	'uTP: rests after 100 dials without an answer, but only if TCP works': function(done) {
+	'uTP: at most 5 dials a second after the first 20': function(done) {
+		var utp = fakeUtp(2, net.connect, true);
+		var swarm = new Swarm(IH, ID, {size: 50, utp: utp});
+		var connect = net.connect;
+		net.connect = function() { return connect.call(net, 1, '127.0.0.1'); };
+		Swarm.utpBudget.left = 20;
+		Swarm.utpBudget.at = Date.now();
+		for (var i = 1; i <= 60; i++) swarm.add('127.0.0.' + i + ':1');
+		realSetTimeout(function() {
+			assert(utp.dials >= 20 && utp.dials < 35, 'at first ' + utp.dials);
+			realSetTimeout(function() {
+				net.connect = connect;
+				assert.equal(utp.dials, 60);
+				assert.equal(Object.keys(swarm._peers).length, 0);
+				swarm.destroy();
+				done();
+			}, 1500);
+		}, 100); // stands for 2 s
+	},
+	'uTP: rests after 300 dials without an answer, but only if TCP works': function(done) {
 		var health = Swarm.utpHealth;
 		var utp = fakeUtp(2, net.connect, true);
 		var swarm = new Swarm(IH, ID, {size: 50, utp: utp});
-		var add = function(from) { for (var i = 0; i < 150; i++) swarm.add('127.0.' + (from + (i >> 7)) + '.' + (1 + i % 128) + ':1'); };
 		var connect = net.connect;
 		net.connect = function() { return connect.call(net, 1, '127.0.0.1'); };
-		health.unanswered = 0;
+		var add = function(net) {
+			health.unanswered = 250;
+			for (var i = 1; i <= 80; i++) swarm.add('127.0.' + net + '.' + i + ':1');
+		};
 		health.tcpWorked = false;
-		add(0);
+		add(1);
 		realSetTimeout(function() {
-			assert.equal(utp.dials, 150);
+			assert.equal(utp.dials, 80);
 			assert.equal(health.offUntil, 0);
-			health.unanswered = 0;
 			health.tcpWorked = true;
-			add(10);
+			add(2);
 			realSetTimeout(function() {
 				net.connect = connect;
 				assert(health.offUntil > Date.now());
-				assert(utp.dials >= 250 && utp.dials < 300, 'dials ' + utp.dials);
+				assert(utp.dials >= 130 && utp.dials < 160, 'dials ' + utp.dials);
 				assert.equal(Object.keys(swarm._peers).length, 0);
 				health.offUntil = 0;
 				swarm.destroy();
 				done();
-			}, 1200);
-		}, 1200);
+			}, 1500);
+		}, 1500);
 	},
 	'a peer that never worked is still forgotten': function(done) {
 		var swarm = new Swarm(IH, ID, {size: 5});
